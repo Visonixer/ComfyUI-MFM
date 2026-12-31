@@ -1,5 +1,44 @@
 # ComfyUI-MFM (Mesh Face Motion)
 
+<!-- FORK_ADDITIONS_START -->
+# Visonixer fork additions
+
+This fork of [alisson-anjos/ComfyUI-MFM](https://github.com/alisson-anjos/ComfyUI-MFM) adds three things on top of upstream `main`.
+
+## 1. Native `MESH` output (GLB / 3D-ready)
+
+- `MFM GNMBodyFaceExtract` -> new `mesh` output: unified GNM v4 Body + Face (37,105 verts, already aligned, camera space -> Y-up, centered)
+- `MFM GNMExtractVideo` -> new `mesh` output: GNM v4 Head
+- new optional inputs: `mesh_frames` (`""` = all frames, `"-1"` = last, `"0,50,100"` = list), `mesh_yup`, `mesh_center`
+- usage: `...Extract` -> `mesh` -> **Save 3D Model (SaveGLB)** or **Preview 3D** (SaveGLB writes one GLB per batch item)
+
+## 2. Silhouette body identity refinement
+
+Upstream only optimises the skeleton PCA (`z_skel`) + pose + translation, so the body surface identity dims stay at 0 (mean body shape). This adds a second optimisation stage in `gnm_body.fit_gnm_body`:
+
+- optimises the GNM Body surface identity dims (region `body`, shared across all frames)
+- loss: silhouette edges per horizontal band (mesh left/right vs mask left/right) + outside-mask distance penalty + L2 prior; skeleton, pose and expressions stay unchanged
+- needs the subject silhouette: connect `person_mask` (MASK) on `MFM GNM v4 Body + Face Extract` (SAM 3 / rmbg / matte / any per-frame mask)
+- inputs: `refine_identity` (BOOLEAN, default True), `identity_steps` (INT, default 60)
+- console: `[MFM] body identity refine k/60: silhouette ... px, outside ... px, prior ...` then `[MFM] GNM Body identity refined on silhouette (body)`
+
+## 3. GNM Head identity -> Body face region
+
+Upstream transfers the GNM Head expressions and gaze onto the GNM Body, but the face shape stays mean (different identity bases). This reads the GNM Head identity (253 dims) from the head fit npz and maps the bind-space displacement onto the GNM Body face vertices with `body_headmap.bin` (from [Pdaa/gnm-full-tracker](https://github.com/Pdaa/gnm-full-tracker)), then skins with the fitted skeleton:
+
+- one-time download: `ComfyUI/models/mfm_gnm_v4/body_headmap.bin` (74 KB)
+  `https://raw.githubusercontent.com/Pdaa/gnm-full-tracker/main/models/body_headmap.bin`
+- input: `transfer_head_identity` (BOOLEAN, default True)
+- env overrides: `MFM_BODY_HEADMAP` (path to body_headmap.bin), `MFM_HEAD_MODEL` (path to gnm_head.npz)
+- console: `[MFM] GNM Head identity transferred to the Body face region (N verts)`
+
+## Notes
+
+- no new Python dependencies; existing outputs, defaults and workflows are unchanged
+- if `body_headmap.bin` or `gnm_head.npz` is missing the head transfer is skipped with a console message; if `person_mask` is not connected the silhouette stage is skipped
+- not yet validated end-to-end in ComfyUI: test on a short clip first
+<!-- FORK_ADDITIONS_END -->
+
 ComfyUI nodes that turn a video into a tracked **3D head mesh** with **Google GNM v4**, and use it in many ways:
 - render it on black or over the video;
 - transfer its motion to a picture;
