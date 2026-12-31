@@ -872,6 +872,131 @@ def _head_identity_bind_delta(head_npz_path, cache_dir, num_body_vertices=None):
         return None
 
 
+# --- MFM_BODY_IDENTITY_PATCH_V1: silhouette-based body identity refinement ---
+def _silhouette_frame_targets(masks, valid_np, n_bins=32, max_frames=8):
+    """Per-frame silhouette targets: left/right mask edges per horizontal band + outside distance grid."""
+    try:
+        import cv2
+    except Exception:
+        return None
+    if masks is None:
+        return None
+    m_arr = np.asarray(masks)
+    if m_arr.ndim == 4:
+        m_arr = m_arr[..., 0]
+    if m_arr.ndim != 3 or m_arr.size == 0:
+        return None
+    T = m_arr.shape[0]
+    val = np.asarray(valid_np).astype(bool) if valid_np is not None else np.ones(T, dtype=bool)
+    cand = [i for i in range(min(T, len(val))) if bool(val[i]) and int((m_arr[i] > 0).sum()) > 0]
+    if not cand:
+        return None
+    if len(cand) > max_frames:
+        sel = np.unique(np.linspace(0, len(cand) - 1, max_frames).round().astype(int).tolist())
+        cand = [cand[int(k)] for k in sel]
+    targets = []
+    for i in cand:
+        m = (m_arr[i] > 0).astype(np.uint8)
+        ys, _xs = np.nonzero(m)
+        if len(ys) < 32:
+            continue
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        dist = cv2.distanceTransform(1 - m, cv2.DIST_L2, 5).astype(np.float32)
+        edges = np.linspace(y0, y1, n_bins + 1)
+        bands = []
+        for b in range(n_bins):
+            a = int(np.floor(edges[b]))
+            c = max(a + 1, int(np.ceil(edges[b + 1])))
+            cols = np.nonzero(m[a:c].any(axis=0))[0]
+            if len(cols) < 2:
+                continue
+            bands.append((float(a), float(c), float(cols[0]), float(cols[-1])))
+        if bands:
+            targets.append((int(i), dist, bands))
+    return targets if targets else None
+
+
+def _refine_body_identity(body_model, id_base, region_idx, expr_t, rot_final, trans_final,
+                          focal_t, valid_np, masks, W, H, steps=60, lr=0.08, prior_w=1.0,
+                          max_frames=8, n_bins=32, label="[MFM]"):
+    """Optimise GNM body identity surface dims so the projected mesh matches the person silhouette.
+
+    Loss: per band |mesh right - mask right| + |mesh left - mask left|, an outside-mask
+    penalty (bilinear distance grid) and an L2 prior on the identity coefficients.
+    Skeleton dims stay fixed. Returns the refined full identity tensor (device of body_model) or None.
+    """
+    targets = _silhouette_frame_targets(masks, valid_np, n_bins=n_bins, max_frames=max_frames)
+    if not targets:
+        return None
+    dev = body_model.device
+    f_ids = [t[0] for t in targets]
+    fidx = torch.tensor(f_ids, dtype=torch.long, device=dev)
+    exp_f = expr_t.index_select(0, fidx) if expr_t is not None else None
+    rot_f = rot_final.index_select(0, fidx)
+    tr_f = trans_final.index_select(0, fidx)
+    foc = focal_t.detach().float().cpu()
+    foc = torch.where(foc > 1.0, foc, torch.full_like(foc, float(max(W, H))))
+    foc_f = foc.index_select(0, torch.tensor(f_ids, dtype=torch.long))
+    cx, cy = float(W) * 0.5, float(H) * 0.5
+    nV = int(body_model.num_vertices)
+    sub = torch.arange(0, nV, 7, dtype=torch.long)
+    id_base = id_base.detach()
+    ridx = region_idx.to(dev)
+    z = torch.zeros(len(region_idx), dtype=torch.float32, device="cpu", requires_grad=True)
+    opt = torch.optim.Adam([z], lr=float(lr))
+    dist_grids = [torch.from_numpy(t[1]).view(1, 1, int(H), int(W)).float() for t in targets]
+    for it in range(int(steps)):
+        opt.zero_grad(set_to_none=True)
+        id_cur = id_base.index_put((ridx,), z.to(dev))
+        v = body_model.skin_vertices(id_cur, exp_f, rot_f, tr_f, bone_aligned=True, chunk_size=len(targets))
+        v = v[:, sub, :].float().cpu()
+        zc = v[..., 2]
+        ok = zc > 0.05
+        zs = torch.where(ok, zc, torch.ones_like(zc))
+        px = cx + foc_f[:, None] * v[..., 0] / zs
+        py = cy + foc_f[:, None] * v[..., 1] / zs
+        loss_w = v.new_zeros(())
+        n_terms = 0
+        for k, (fi, _dist, bands) in enumerate(targets):
+            okk = ok[k]
+            if not bool(okk.any()):
+                continue
+            pxk = px[k]
+            pyk = py[k]
+            for (a, c, tl, trr) in bands:
+                sel = okk & (pyk >= a) & (pyk < c)
+                if int(sel.sum()) < 8:
+                    continue
+                xk = pxk[sel]
+                loss_w = loss_w + (xk.max() - trr).abs() + (xk.min() - tl).abs()
+                n_terms += 1
+        loss_w = loss_w / max(1, n_terms)
+        loss_o = v.new_zeros(())
+        for k, (fi, _dist, _bands) in enumerate(targets):
+            okk = ok[k]
+            if not bool(okk.any()):
+                continue
+            gx = 2.0 * px[k].clamp(0.0, float(W - 1)) / max(float(W - 1), 1.0) - 1.0
+            gy = 2.0 * py[k].clamp(0.0, float(H - 1)) / max(float(H - 1), 1.0) - 1.0
+            grid = torch.stack([gx, gy], dim=-1).view(1, 1, -1, 2)
+            d = F.grid_sample(dist_grids[k], grid, mode="bilinear", padding_mode="border", align_corners=True).view(-1)
+            w = okk.float()
+            loss_o = loss_o + (d * w).sum() / w.sum().clamp(min=1.0)
+        loss_o = loss_o / len(targets)
+        loss_p = (z ** 2).mean()
+        loss = loss_w + 0.35 * loss_o + float(prior_w) * loss_p
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            z.clamp_(-3.0, 3.0)
+        if it % 15 == 0 or it == int(steps) - 1:
+            print(f"{label} body identity refine {it + 1}/{steps}: silhouette {float(loss_w.detach()):.2f}px, "
+                  f"outside {float(loss_o.detach()):.2f}px, prior {float(loss_p.detach()):.3f}", flush=True)
+    with torch.no_grad():
+        id_out = id_base.index_put((ridx,), z.detach().to(dev))
+    return id_out
+
+
 def fit_gnm_body(
     body_model: GNMBodyTorch,
     mhr_track: dict,
@@ -888,6 +1013,10 @@ def fit_gnm_body(
     hands_mode: str = "full",
     progress=None,
     head_identity_transfer: bool = True,
+    silhouette_mask=None,
+    identity_steps: int = 60,
+    identity_regions: str = "body",
+    identity_lr: float = 0.08,
 ) -> tuple[np.ndarray, dict]:
     """Fit GNM v4 Body (skeleton + 64 joints + translation + 383 facial expressions) in PyTorch.
 
@@ -1304,6 +1433,27 @@ def fit_gnm_body(
                     sample = rng.standard_normal(len(idxs)).astype(np.float32) * float(prior_std)
                     id_final[idxs] = torch.from_numpy(sample).to(dev)
         expr_t_full = torch.from_numpy(expr_np).to(dev)
+
+        # --- MFM_BODY_IDENTITY_PATCH_V1: silhouette-based body identity (surface) refinement ---
+        if silhouette_mask is not None and int(identity_steps) > 0 and identity_mode == "original":
+            try:
+                _regs = [r.strip() for r in str(identity_regions).split(",") if r.strip()]
+                _idxs = [body_model.identity_regions[r] for r in _regs
+                         if r in getattr(body_model, "identity_regions", {})
+                         and len(body_model.identity_regions[r]) > 0]
+                if _idxs:
+                    _ridx = torch.as_tensor(np.unique(np.concatenate(_idxs)).astype(np.int64), dtype=torch.long)
+                    _vnp = valid_t.detach().cpu().numpy() if torch.is_tensor(valid_t) else valid_t
+                    _id_ref = _refine_body_identity(
+                        body_model, id_final, _ridx, expr_t_full, rot_final, trans_final,
+                        focal_t, _vnp, silhouette_mask, int(W), int(H),
+                        steps=int(identity_steps), lr=float(identity_lr),
+                    )
+                    if _id_ref is not None:
+                        id_final = _id_ref.detach()
+                        print("[MFM] GNM Body identity refined on silhouette (" + ",".join(_regs) + ")", flush=True)
+            except Exception as _e:
+                print(f"[MFM] GNM Body identity refinement skipped: {_e}", flush=True)
 
         # Report final core 3D joint error (meters) for diagnostics.
         _, t_w_f, _, _ = body_model.forward_kinematics(id_final.unsqueeze(0), rot_final, trans_final, bone_aligned=True)

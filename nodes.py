@@ -2251,6 +2251,8 @@ class MFM_GNMBodyFaceExtract:
                 "mesh_yup": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: convert OpenCV camera space (+Y down, +Z forward) to glTF/Blender Y-up."}),
                 "mesh_center": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: center the mesh on frame 0 bounding box (root motion kept)."}),
                 "transfer_head_identity": ("BOOLEAN", {"default": True, "tooltip": "Transfer the GNM Head identity (253 dims) onto the GNM Body face region. Needs body_headmap.bin in the MFM model folder (Pdaa/gnm-full-tracker)."}),
+                "refine_identity": ("BOOLEAN", {"default": True, "tooltip": "Silhouette identity stage: refine the GNM Body surface identity (region body) so the mesh matches the person_mask silhouette. Needs person_mask connected."}),
+                "identity_steps": ("INT", {"default": 60, "min": 0, "max": 200, "step": 10, "tooltip": "Adam steps for the silhouette identity stage (0 = off)."}),
             },
         }
 
@@ -2261,7 +2263,8 @@ class MFM_GNMBodyFaceExtract:
                 mesh_background="black", person_mask=None, hands_mode="full",
                 landmark_model="edge_xxs", gmr_expression_init=False, backend="pytorch",
                 mesh_frames="", mesh_yup=True, mesh_center=True,
-                transfer_head_identity=True):
+                transfer_head_identity=True,
+                refine_identity=True, identity_steps=60):
         from . import gnm_body
 
         progress = _Progress()
@@ -2303,8 +2306,9 @@ class MFM_GNMBodyFaceExtract:
             head_npz_path=str(paths[0]), head_verts_cam=head_verts, head_topo=_topology(),
             fit_steps=int(body_fit_steps), identity_mode=identity_mode, prior_std=float(prior_std),
             prior_seed=int(prior_seed), expression_scale=float(expression_scale),
-            hands_mode=hands_mode, progress=progress.sub(0.78, 0.96),
+            hands_mode=hands_mode, progress=progress.sub(0.78, 0.90),
             head_identity_transfer=bool(transfer_head_identity),
+            silhouette_mask=(masks if refine_identity else None), identity_steps=int(identity_steps),
         )
         opts_dict = {**(render_options or {}), "color_mode": color_mode, "mesh_background": mesh_background}
         opts = _opts(opts_dict)
