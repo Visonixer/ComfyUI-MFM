@@ -798,6 +798,80 @@ def _compute_arm_hand_visibility(
     return r_h, l_h, r_e, l_e
 
 
+# --- MFM_HEAD_IDENTITY_PATCH_V1: GNM Head identity -> GNM Body face region (vertex space) ---
+def _skin_with_bind(body_model, identity, bind_base, expression, rotations, translation,
+                    bone_aligned=True, chunk_size=32):
+    """Same math as GNMBodyTorch.skin_vertices, but with an explicit bind-pose vertex buffer (V, 3)."""
+    T = rotations.shape[0]
+    dev = body_model.device
+    out = torch.empty((T, body_model.num_vertices, 3), dtype=torch.float32, device="cpu")
+    sw = body_model.rig_skinning_weights
+    idn = identity.to(dev, dtype=torch.float32) if identity is not None else None
+    idn_fk = idn.unsqueeze(0) if (idn is not None and idn.ndim == 1) else idn
+    for s in range(0, T, int(chunk_size)):
+        e = min(T, s + int(chunk_size))
+        rot_c = rotations[s:e].to(dev, dtype=torch.float32)
+        tr_c = translation[s:e].to(dev, dtype=torch.float32)
+        expr_c = expression[s:e].to(dev, dtype=torch.float32) if expression is not None else None
+        v = bind_base.to(dev, dtype=torch.float32).unsqueeze(0).expand(e - s, -1, -1)
+        if expr_c is not None:
+            v = v + (expr_c @ body_model.expr_basis.reshape(body_model.expression_dim, -1)).reshape(
+                e - s, body_model.num_vertices, 3)
+        R_w, t_w, j_bind, r_world = body_model.forward_kinematics(idn_fk, rot_c, tr_c, bone_aligned=bone_aligned)
+        R_def, t_base = body_model.deformation_transforms(R_w, t_w, r_world, j_bind)
+        aff = torch.cat([R_def.reshape(e - s, body_model.num_deform_joints, 9), t_base], dim=-1)
+        aff_v = torch.matmul(aff.transpose(1, 2), sw).transpose(1, 2)
+        Rv = aff_v[..., :9].reshape(e - s, body_model.num_vertices, 3, 3)
+        tv = aff_v[..., 9:]
+        posed = torch.einsum("bvmn,bvn->bvm", Rv, v) + tv
+        out[s:e] = posed.cpu().detach()
+    return out
+
+
+def _head_identity_bind_delta(head_npz_path, cache_dir, num_body_vertices=None):
+    """Bind-space (V_body, 3) displacement from the GNM Head identity fit, mapped with body_headmap.bin.
+
+    body_headmap.bin (Pdaa/gnm-full-tracker): int16 little-endian, one entry per GNM Body vertex:
+    body vertex -> GNM Head vertex (-1 = none).
+    """
+    try:
+        from pathlib import Path as _P
+        import os as _os
+        if head_npz_path is None or not _os.path.exists(str(head_npz_path)):
+            return None
+        cache = _P(str(cache_dir))
+        hm_path = _os.environ.get("MFM_BODY_HEADMAP") or str(cache / "body_headmap.bin")
+        if not _os.path.exists(hm_path):
+            print("[MFM] head identity: body_headmap.bin not found at %s" % hm_path, flush=True)
+            return None
+        head_model = _os.environ.get("MFM_HEAD_MODEL") or str(cache / "gnm_cache" / "v4_0" / "gnm_head.npz")
+        if not _os.path.exists(head_model):
+            print("[MFM] head identity: gnm_head.npz not found at %s" % head_model, flush=True)
+            return None
+        hd = np.load(str(head_npz_path), allow_pickle=False)
+        if "identity" not in hd.files:
+            print("[MFM] head identity: no 'identity' array in the head fit npz", flush=True)
+            return None
+        id_head = np.asarray(hd["identity"], dtype=np.float32).reshape(-1)
+        from .gnm_forward import GNMForward
+        gnm = GNMForward(head_model)
+        if id_head.shape[0] != gnm.identity_dim:
+            print(f"[MFM] head identity: dim mismatch ({id_head.shape[0]} vs {gnm.identity_dim})", flush=True)
+            return None
+        delta_head = np.tensordot(id_head, gnm.id_basis, axes=(0, 0)).astype(np.float32)  # (V_head, 3)
+        hm = np.fromfile(hm_path, dtype="<i2").astype(np.int64)
+        if num_body_vertices is not None and hm.shape[0] != int(num_body_vertices):
+            print(f"[MFM] head identity: body_headmap.bin length {hm.shape[0]} != body vertices {int(num_body_vertices)}", flush=True)
+            return None
+        delta = np.zeros((hm.shape[0], 3), dtype=np.float32)
+        m = (hm >= 0) & (hm < delta_head.shape[0])
+        delta[m] = delta_head[hm[m]]
+        return torch.from_numpy(delta)
+    except Exception as _e:
+        print(f"[MFM] head identity delta failed: {_e}", flush=True)
+        return None
+
+
 def fit_gnm_body(
     body_model: GNMBodyTorch,
     mhr_track: dict,
@@ -813,6 +887,7 @@ def fit_gnm_body(
     expression_scale: float = 1.0,
     hands_mode: str = "full",
     progress=None,
+    head_identity_transfer: bool = True,
 ) -> tuple[np.ndarray, dict]:
     """Fit GNM v4 Body (skeleton + 64 joints + translation + 383 facial expressions) in PyTorch.
 
@@ -1237,7 +1312,23 @@ def fit_gnm_body(
         log.info("[MFM] GNM Body fit done (%d frames, %d steps, hands_mode=%s): core 3D joint error %.2f cm", T, steps, hands_mode, mean_err_cm)
         print(f"[MFM] GNM Body fit done ({T} frames, {steps} steps, hands_mode={hands_mode}): core 3D joint error {mean_err_cm:.2f} cm", flush=True)
 
-        verts = body_model.skin_vertices(id_final, expr_t_full, rot_final, trans_final, bone_aligned=True, chunk_size=32)
+        # --- MFM_HEAD_IDENTITY_PATCH_V1: transfer the GNM Head identity onto the Body face region ---
+        _head_delta = None
+        if head_identity_transfer and identity_mode == "original":
+            try:
+                _head_delta = _head_identity_bind_delta(head_npz_path, Path(body_model.npz_path).parent,
+                                                       int(body_model.num_vertices))
+                if _head_delta is not None:
+                    _n_mapped = int((_head_delta.abs().sum(dim=1) > 0).sum())
+                    print(f"[MFM] GNM Head identity transferred to the Body face region ({_n_mapped} verts)", flush=True)
+            except Exception as _e:
+                print(f"[MFM] head identity transfer skipped: {_e}", flush=True)
+        if _head_delta is not None:
+            _bind = body_model.bind_vertices(id_final) + _head_delta.to(body_model.device).float()
+            verts = _skin_with_bind(body_model, id_final, _bind, expr_t_full, rot_final, trans_final,
+                                    bone_aligned=True, chunk_size=32)
+        else:
+            verts = body_model.skin_vertices(id_final, expr_t_full, rot_final, trans_final, bone_aligned=True, chunk_size=32)
 
     params = {
         "identity": id_final.cpu().numpy(),
@@ -1253,6 +1344,7 @@ def fit_gnm_body(
         "r_hand_vis": r_hvis_np,
         "l_hand_vis": l_hvis_np,
         "mean_core_joint_error_cm": mean_err_cm,
+        "head_identity_transfer": bool(_head_delta is not None),
     }
     return verts.numpy(), params
 

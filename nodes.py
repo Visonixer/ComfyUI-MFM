@@ -2250,6 +2250,7 @@ class MFM_GNMBodyFaceExtract:
                 "mesh_frames": ("STRING", {"default": "", "tooltip": "Mesh export: frames for the MESH output. '' = all frames, '-1' = last, or a list like '0,50,100'."}),
                 "mesh_yup": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: convert OpenCV camera space (+Y down, +Z forward) to glTF/Blender Y-up."}),
                 "mesh_center": ("BOOLEAN", {"default": True, "tooltip": "Mesh export: center the mesh on frame 0 bounding box (root motion kept)."}),
+                "transfer_head_identity": ("BOOLEAN", {"default": True, "tooltip": "Transfer the GNM Head identity (253 dims) onto the GNM Body face region. Needs body_headmap.bin in the MFM model folder (Pdaa/gnm-full-tracker)."}),
             },
         }
 
@@ -2259,7 +2260,8 @@ class MFM_GNMBodyFaceExtract:
                 expression_freedom=1.0, temporal_smoothing=1.0, expression_scale=1.0, run_hand_refinement=True,
                 mesh_background="black", person_mask=None, hands_mode="full",
                 landmark_model="edge_xxs", gmr_expression_init=False, backend="pytorch",
-                mesh_frames="", mesh_yup=True, mesh_center=True):
+                mesh_frames="", mesh_yup=True, mesh_center=True,
+                transfer_head_identity=True):
         from . import gnm_body
 
         progress = _Progress()
@@ -2302,6 +2304,7 @@ class MFM_GNMBodyFaceExtract:
             fit_steps=int(body_fit_steps), identity_mode=identity_mode, prior_std=float(prior_std),
             prior_seed=int(prior_seed), expression_scale=float(expression_scale),
             hands_mode=hands_mode, progress=progress.sub(0.78, 0.96),
+            head_identity_transfer=bool(transfer_head_identity),
         )
         opts_dict = {**(render_options or {}), "color_mode": color_mode, "mesh_background": mesh_background}
         opts = _opts(opts_dict)
